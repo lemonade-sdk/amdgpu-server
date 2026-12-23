@@ -1,4 +1,4 @@
-#include "ryzenai/inference_engine.h"
+﻿#include "ryzenai/inference_engine.h"
 #include <ort_genai.h>
 #include <ort_genai_c.h>
 #include <filesystem>
@@ -9,7 +9,82 @@
 #include <thread>
 #include <chrono>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace ryzenai {
+namespace {
+class HcRequestScope {
+    using Set = int (*)(int);
+    using Stats = int (*)(uint64_t*,uint64_t*);
+    Set set_ = nullptr;
+    Stats stats_ = nullptr;
+    bool explicit_ = false;
+    bool phased_ = false, switched_ = false;
+    int pre_ = 1024, dec_ = 1024;
+    uint64_t ph_ = 0, pf_ = 0;
+public:
+    explicit HcRequestScope(const GenerationParams& p) : explicit_(p.hc_explicit), phased_(p.hc_phased), pre_(p.hc_prefill), dec_(p.hc_decode) {
+#ifdef _WIN32
+        auto module = GetModuleHandleW(L"custom_kernels_gfx1201.dll");
+        if (module) {
+            wchar_t dll[32768], exe[32768];
+            DWORD nd=GetModuleFileNameW(module,dll,32768), ne=GetModuleFileNameW(nullptr,exe,32768);
+            std::error_code ec;
+            if (nd && nd<32768 && ne && ne<32768 &&
+                std::filesystem::equivalent(std::filesystem::path(dll),
+                  std::filesystem::path(exe).parent_path()/L"custom_kernels_gfx1201.dll",ec)) {
+                set_=reinterpret_cast<Set>(GetProcAddress(module,"hip_hc_set_variant"));
+                stats_=reinterpret_cast<Stats>(GetProcAddress(module,"hip_hc_get_stats"));
+            }
+        }
+#endif
+        if (!set_ || !stats_) {
+            set_=nullptr; stats_=nullptr;
+            if (explicit_) throw std::runtime_error("HC dynamic DLL not loaded beside server; warm up without hc_variant first");
+            return;
+        }
+        if (set_(phased_ ? pre_ : p.hc_variant)!=0) throw std::runtime_error("HC variant rejected");
+    }
+    void afterFirstToken() {
+        if (!phased_ || switched_ || !set_) return;
+        stats_(&ph_,&pf_);
+        if (set_(dec_)!=0) throw std::runtime_error("HC decode variant rejected");
+        switched_=true;
+    }
+    void capture(CompletionTimingData* timing) const {
+        if (!stats_ || !timing) return;
+        if (!phased_) {
+            timing->hc_variant=stats_(&timing->hc_hits,&timing->hc_fallbacks);
+            return;
+        }
+        timing->hc_prefill=pre_; timing->hc_decode=dec_;
+        if (switched_) {
+            timing->hc_prefill_hits=ph_; timing->hc_prefill_fallbacks=pf_;
+            stats_(&timing->hc_decode_hits,&timing->hc_decode_fallbacks);
+        } else {
+            stats_(&timing->hc_prefill_hits,&timing->hc_prefill_fallbacks);
+        }
+    }
+    ~HcRequestScope() {
+        if (!set_) return;
+        if (explicit_) {
+            CompletionTimingData t; capture(&t);
+            if (phased_) std::cerr << "[HC] prefill=" << pre_ << " hits=" << t.hc_prefill_hits << " fallback=" << t.hc_prefill_fallbacks
+                << " decode=" << dec_ << " hits=" << t.hc_decode_hits << " fallback=" << t.hc_decode_fallbacks << std::endl;
+            else std::cerr << "[HC] variant=" << t.hc_variant << " hits=" << t.hc_hits << " fallback=" << t.hc_fallbacks << std::endl;
+        }
+        set_(1024);
+    }
+    HcRequestScope(const HcRequestScope&)=delete;
+    HcRequestScope& operator=(const HcRequestScope&)=delete;
+};
+}
+
 
 namespace fs = std::filesystem;
 
@@ -548,6 +623,7 @@ OgaGenerator* InferenceEngine::prepareTextGenerator(const std::vector<int32_t>& 
 
 std::string InferenceEngine::complete(const std::string& prompt, const GenerationParams& params, CompletionTimingData* out_timing, bool reuse_kv) {
     std::lock_guard<std::mutex> lock(inference_mutex_);
+    HcRequestScope hc_scope(params);
     
     try {
         // Start timing
@@ -574,6 +650,7 @@ std::string InferenceEngine::complete(const std::string& prompt, const Generatio
         int new_generated = 0;
         while (!generator->IsDone() && new_generated < params.max_length) {
             generator->GenerateNextToken();
+            hc_scope.afterFirstToken();
             ++new_generated;
 
             // Track time to first token
@@ -622,6 +699,7 @@ std::string InferenceEngine::complete(const std::string& prompt, const Generatio
             out_timing->ttft_seconds = ttft_seconds;
             out_timing->tps = tps;
             out_timing->total_time_ms = total_time_ms;
+            hc_scope.capture(out_timing);
         }
         
         // Decode only the newly generated tokens (skip the input prompt)
@@ -658,6 +736,7 @@ void InferenceEngine::streamComplete(const std::string& prompt,
                                      StreamCallback callback,
                                      bool reuse_kv) {
     std::lock_guard<std::mutex> lock(inference_mutex_);
+    HcRequestScope hc_scope(params);
 
     try {
         // Tokenize input
@@ -689,6 +768,7 @@ void InferenceEngine::streamComplete(const std::string& prompt,
         while (!generator->IsDone() && !client_disconnected &&
                static_cast<int>(token_count) < params.max_length) {
             generator->GenerateNextToken();
+            hc_scope.afterFirstToken();
             
             // Get just the new token
             const int32_t* all_tokens = generator->GetSequenceData(0);
@@ -825,6 +905,7 @@ std::string InferenceEngine::completeMultimodal(const std::string& prompt,
                                                 const GenerationParams& params,
                                                 CompletionTimingData* out_timing) {
     std::lock_guard<std::mutex> lock(inference_mutex_);
+    HcRequestScope hc_scope(params);
     if (!processor_) {
         throw std::runtime_error("Multimodal completion requested but model is not multimodal");
     }
@@ -869,6 +950,7 @@ std::string InferenceEngine::completeMultimodal(const std::string& prompt,
     int generated = 0;
     while (!generator->IsDone() && generated < params.max_length) {
         generator->GenerateNextToken();
+            hc_scope.afterFirstToken();
         if (!first_token_received) {
             first_token_time = std::chrono::high_resolution_clock::now();
             first_token_received = true;
@@ -896,6 +978,7 @@ std::string InferenceEngine::completeMultimodal(const std::string& prompt,
         out_timing->ttft_seconds = ttft.count() / 1000.0;
         out_timing->tps = (generated > 1 && decode_s > 0) ? (generated - 1) / decode_s : 0.0;
         out_timing->total_time_ms = static_cast<double>(total.count());
+        hc_scope.capture(out_timing);
     }
     std::cout << "[InferenceEngine] Generated " << generated << " tokens (multimodal)" << std::endl;
     return result;
@@ -906,6 +989,7 @@ void InferenceEngine::streamCompleteMultimodal(const std::string& prompt,
                                                const GenerationParams& params,
                                                StreamCallback callback) {
     std::lock_guard<std::mutex> lock(inference_mutex_);
+    HcRequestScope hc_scope(params);
     if (!processor_) {
         throw std::runtime_error("Multimodal completion requested but model is not multimodal");
     }
@@ -946,6 +1030,7 @@ void InferenceEngine::streamCompleteMultimodal(const std::string& prompt,
     bool client_disconnected = false;
     while (!generator->IsDone() && generated < params.max_length && !client_disconnected) {
         generator->GenerateNextToken();
+            hc_scope.afterFirstToken();
         const int32_t* toks = generator->GetSequenceData(0);
         size_t n = generator->GetSequenceCount(0);
         const char* decoded = stream->Decode(toks[n - 1]);

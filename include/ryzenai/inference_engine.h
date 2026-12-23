@@ -5,6 +5,7 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <cstdint>
 
 // Forward declarations for ONNX Runtime GenAI
 struct OgaModel;
@@ -18,6 +19,11 @@ namespace ryzenai {
 
 // Timing data returned from completion
 struct CompletionTimingData {
+    int hc_variant = -1;
+    uint64_t hc_hits = 0, hc_fallbacks = 0;
+    int hc_prefill = -1, hc_decode = -1;
+    uint64_t hc_prefill_hits = 0, hc_prefill_fallbacks = 0;
+    uint64_t hc_decode_hits = 0, hc_decode_fallbacks = 0;
     int token_count = 0;           // Number of generated tokens
     double ttft_seconds = 0.0;     // Time to first token in seconds
     double tps = 0.0;              // Tokens per second (decode speed)

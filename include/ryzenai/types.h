@@ -61,6 +61,10 @@ struct ChatCompletionRequest {
 
 // Generation parameters for ONNX GenAI
 struct GenerationParams {
+    int hc_variant = 1024;
+    bool hc_explicit = false;
+    int hc_prefill = 1024, hc_decode = 1024;
+    bool hc_phased = false;
     int max_length = 2048;
     float temperature = 0.7f;
     float top_p = 0.9f;

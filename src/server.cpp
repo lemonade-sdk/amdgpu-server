@@ -1,3 +1,4 @@
+﻿#include <cstdlib>
 #include "ryzenai/server.h"
 #include "ryzenai/tool_calls.h"
 #include "ryzenai/reasoning.h"
@@ -9,6 +10,60 @@
 #include <fstream>
 
 namespace ryzenai {
+
+// Non-default experimental kernels require an explicit process opt-in.
+static bool parseHcVariant(const ryzenai::json& j, int& v, std::string& error, const char* key = "hc_variant") {
+    v=1024;
+    if (!j.contains(key)) return true;
+    if (!j[key].is_string()) { error="hc_variant must be a string"; return false; }
+    const auto name=j[key].get<std::string>();
+    if (name=="HC_AUTO") v=0;
+    else if (name=="HC2048_SPLIT") v=2048;
+    else if (name=="HC4096_SPLIT") v=4096;
+    else if (name=="HC_FUSED") v=4097;
+    else if (name=="HC_VECTOR") v=4098;
+    else {
+        bool found=false;
+        for(int n=32;n<=1024;n+=32) if(name=="HC"+std::to_string(n)){v=n;found=true;break;}
+        if(!found){error="Unknown hc_variant";return false;}
+    }
+    const char* enabled=std::getenv("HIPDNN_EP_HC_EXPERIMENTAL");
+    if(v!=1024 && v!=0 && (!enabled || std::string(enabled)!="1")){
+        error="Experimental HC variant disabled";return false;
+    }
+    return true;
+}
+
+static bool parseHcSelection(const json& j, GenerationParams& p, std::string& error) {
+    p.hc_phased = j.contains("hc_prefill") || j.contains("hc_decode");
+    p.hc_explicit = p.hc_phased || j.contains("hc_variant");
+    if (!parseHcVariant(j,p.hc_variant,error)) return false;
+    p.hc_prefill = p.hc_decode = p.hc_variant;
+    if (!p.hc_phased) return true;
+    if (j.contains("hc_variant")) { error="Use hc_variant or phase parameters, not both"; return false; }
+    if (!parseHcVariant(j,p.hc_prefill,error,"hc_prefill") ||
+        !parseHcVariant(j,p.hc_decode,error,"hc_decode")) return false;
+    if (p.hc_prefill==0) p.hc_prefill=1024;
+    if (p.hc_decode==0) p.hc_decode=736;
+    const char* enabled=std::getenv("HIPDNN_EP_HC_EXPERIMENTAL");
+    if (p.hc_decode!=1024 && (!enabled || std::string(enabled)!="1")) {
+        error="Experimental decode variant disabled"; return false;
+    }
+    return true;
+}
+static void copyHcSelection(GenerationParams& p,const GenerationParams& hc) {
+    p.hc_variant=hc.hc_variant; p.hc_explicit=hc.hc_explicit;
+    p.hc_phased=hc.hc_phased; p.hc_prefill=hc.hc_prefill; p.hc_decode=hc.hc_decode;
+}
+static void addHcDispatch(json& response,const CompletionTimingData& t) {
+    if (t.hc_variant>=0)
+        response["hc_dispatch"]={{"variant_id",t.hc_variant},{"hits",t.hc_hits},{"fallbacks",t.hc_fallbacks}};
+    if (t.hc_prefill>=0) {
+        response["hc_dispatch"]={{"prefill",{{"variant_id",t.hc_prefill},{"hits",t.hc_prefill_hits},{"fallbacks",t.hc_prefill_fallbacks}}},
+                                 {"decode",{{"variant_id",t.hc_decode},{"hits",t.hc_decode_hits},{"fallbacks",t.hc_decode_fallbacks}}}};
+    }
+}
+
 
 namespace {
 
@@ -285,6 +340,12 @@ void RyzenAIServer::handleCompletions(const httplib::Request& req, httplib::Resp
     try {
         // Parse request
         json request_json = json::parse(req.body);
+        GenerationParams hc_selection; std::string hc_error;
+        if (!parseHcSelection(request_json,hc_selection,hc_error)) {
+            res.status=400;
+            res.set_content(createErrorResponse(hc_error,"invalid_request").dump(),"application/json");
+            return;
+        }
         auto comp_req = CompletionRequest::fromJSON(request_json);
         
         if (comp_req.prompt.empty()) {
@@ -314,6 +375,7 @@ void RyzenAIServer::handleCompletions(const httplib::Request& req, httplib::Resp
                 comp_req.max_tokens, comp_req.temperature, comp_req.top_p,
                 comp_req.top_k, comp_req.repeat_penalty, comp_req.stop
             );
+            copyHcSelection(params,hc_selection);
             
             std::string prompt = comp_req.prompt;
             std::string model_id = model_id_;
@@ -554,6 +616,7 @@ void RyzenAIServer::handleCompletions(const httplib::Request& req, httplib::Resp
                 comp_req.max_tokens, comp_req.temperature, comp_req.top_p,
                 comp_req.top_k, comp_req.repeat_penalty, comp_req.stop
             );
+            copyHcSelection(params,hc_selection);
             
             CompletionTimingData timing;
             std::string output = inference_engine_->complete(comp_req.prompt, params, &timing);
@@ -604,6 +667,7 @@ void RyzenAIServer::handleCompletions(const httplib::Request& req, httplib::Resp
             };
             
             std::cout << "[Server] [OK] Completion generated (" << timing.total_time_ms << "ms)" << std::endl;
+            addHcDispatch(response,timing);
             res.set_content(response.dump(), "application/json");
         }
         
@@ -623,6 +687,12 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
     try {
         // Parse request
         json request_json = json::parse(req.body);
+        GenerationParams hc_selection; std::string hc_error;
+        if (!parseHcSelection(request_json,hc_selection,hc_error)) {
+            res.status=400;
+            res.set_content(createErrorResponse(hc_error,"invalid_request").dump(),"application/json");
+            return;
+        }
         auto chat_req = ChatCompletionRequest::fromJSON(request_json);
         
         if (chat_req.messages.empty()) {
@@ -673,6 +743,7 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
                 chat_req.max_tokens, chat_req.temperature, chat_req.top_p,
                 chat_req.top_k, chat_req.repeat_penalty, chat_req.stop
             );
+            copyHcSelection(params,hc_selection);
             
             std::string model_id = model_id_;
             bool has_tools = !chat_req.tools.empty();
@@ -954,6 +1025,7 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
                 chat_req.max_tokens, chat_req.temperature, chat_req.top_p,
                 chat_req.top_k, chat_req.repeat_penalty, chat_req.stop
             );
+            copyHcSelection(params,hc_selection);
             
             CompletionTimingData timing;
             std::string output = inference_engine_->complete(prompt, params, &timing);
@@ -1030,6 +1102,7 @@ void RyzenAIServer::handleChatCompletions(const httplib::Request& req, httplib::
             };
             
             std::cout << "[Server] [OK] Chat completion generated (" << timing.total_time_ms << "ms)" << std::endl;
+            addHcDispatch(response,timing);
             res.set_content(response.dump(), "application/json");
         }
         
@@ -1063,6 +1136,12 @@ void RyzenAIServer::handleMultimodalChat(const json& request_json,
     GenerationParams params = createGenerationParams(
         chat_req.max_tokens, chat_req.temperature, chat_req.top_p,
         chat_req.top_k, chat_req.repeat_penalty, chat_req.stop);
+
+    GenerationParams hc_selection; std::string hc_error;
+    if (!parseHcSelection(request_json,hc_selection,hc_error)) {
+        res.status=400; res.set_content(createErrorResponse(hc_error,"invalid_request").dump(),"application/json"); return;
+    }
+    copyHcSelection(params,hc_selection);
 
     auto escapeJson = [](const std::string& str) -> std::string {
         std::string e;
@@ -1158,6 +1237,7 @@ void RyzenAIServer::handleMultimodalChat(const json& request_json,
             {"decoding_speed_tps", timing.tps}
         }}
     };
+    addHcDispatch(response,timing);
     res.set_content(response.dump(), "application/json");
 }
 
@@ -1187,6 +1267,12 @@ void RyzenAIServer::handleResponses(const httplib::Request& req, httplib::Respon
     try {
         // Parse request
         json request_json = json::parse(req.body);
+        GenerationParams hc_selection; std::string hc_error;
+        if (!parseHcSelection(request_json,hc_selection,hc_error)) {
+            res.status=400;
+            res.set_content(createErrorResponse(hc_error,"invalid_request").dump(),"application/json");
+            return;
+        }
         
         // Extract parameters (following ResponsesRequest format)
         bool stream = request_json.value("stream", false);
@@ -1224,6 +1310,7 @@ void RyzenAIServer::handleResponses(const httplib::Request& req, httplib::Respon
                 max_output_tokens, temperature, top_p,
                 top_k, repeat_penalty, {}
             );
+            copyHcSelection(params,hc_selection);
             
             std::string model_name = model;
             
@@ -1360,8 +1447,10 @@ void RyzenAIServer::handleResponses(const httplib::Request& req, httplib::Respon
                 max_output_tokens, temperature, top_p,
                 top_k, repeat_penalty, {}
             );
+            copyHcSelection(params,hc_selection);
             
-            std::string generated_text = inference_engine_->complete(prompt, params);
+            CompletionTimingData timing;
+            std::string generated_text = inference_engine_->complete(prompt, params, &timing);
             
             // Create Response object
             json response = {
@@ -1389,6 +1478,7 @@ void RyzenAIServer::handleResponses(const httplib::Request& req, httplib::Respon
                 {"tools", json::array()}
             };
             
+            addHcDispatch(response,timing);
             res.set_content(response.dump(), "application/json");
             std::cout << "[Server] Non-streaming responses completed" << std::endl;
         }
