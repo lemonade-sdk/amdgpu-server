@@ -511,7 +511,7 @@ OgaGenerator* InferenceEngine::prepareTextGenerator(const std::vector<int32_t>& 
         chat_do_sample_ != params.do_sample;
 
     if (!chat_generator_ || params_changed) {
-        int ctx = (model_context_length_ > 0) ? model_context_length_ : max_prompt_length_;
+        int ctx = max_prompt_length_;
         int need = static_cast<int>(input_ids.size()) + params.max_length;
         if (ctx < need) ctx = need;
         auto gp = OgaGeneratorParams::Create(*model_);
