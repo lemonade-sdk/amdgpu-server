@@ -140,6 +140,7 @@ GenerationParams RyzenAIServer::createGenerationParams(int max_tokens, float tem
     // The request parsing already handles providing defaults when values aren't specified
     params.max_length = max_tokens;
     params.temperature = temperature;
+    if (temperature == 0.0f) params.do_sample = false;
     params.top_p = top_p;
     params.top_k = top_k;
     params.repetition_penalty = repeat_penalty;
